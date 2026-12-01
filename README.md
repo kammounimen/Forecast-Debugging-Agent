@@ -9,6 +9,9 @@ LLM : `databricks-gpt-oss-120b` (endpoint Databricks, aucune clé externe) | Orc
 > Résultats détaillés, analyse d'erreurs, coût et limites : voir **[RAPPORT_EVALUATION.md](RAPPORT_EVALUATION.md)**.
 > Prototype non commercial, données **synthétiques**. L'analyse est produite par des agents LLM et peut être inexacte.
 
+[Forecast_Debugging_Agent (5).html](https://github.com/user-attachments/files/35711555/Forecast_Debugging_Agent.5.html)
+
+
 ---
 
 ## Table des matières
