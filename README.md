@@ -44,6 +44,8 @@ Quand les deux résultats diffèrent (exemple : 1 000 contre 1 350 unités), l'e
 
 **Objectif** : construire un système qui mène cette enquête automatiquement avec des outils en lecture seule, identifie la **cause racine**, fournit des **preuves**, un **niveau de confiance** et une **recommandation**, puis présente le tout dans une application lisible par un humain.
 
+**Objectif lié à la base de données** : structurer les données de prévision dans Databricks Unity Catalog (`workspace.forecast_debug`), puis les comparer par cas pour rendre l'enquête reproductible. Les tables sources conservent les prévisions, features, configurations et exécutions ; les tables `cmp_*` exposent les écarts calculés. Les documents RAG et la vérité terrain restent séparés, et les agents n'ont qu'un accès en lecture aux données autorisées.
+
 ### Valeur apportée (et ce qui n'est pas démontré)
 
 | Apport | Comment le projet le fournit |
@@ -199,6 +201,8 @@ Les données sont **synthétiques** : on ne sait pas si les données réelles de
 
 Catalogue : `workspace`, schéma : `forecast_debug`, volume : `raw` (dossiers `data/` et `rag_docs/`).
 
+Le dataset n'est pas un benchmark public ni un export de données réelles. Il représente 12 scénarios contrôlés de prévisions de ventes : chaque cas contient une prévision **Batch** et une prévision **Real-Time**, ainsi que leurs features, configurations et informations d'exécution. Les six CSV décrivent ces données structurées ; les dix fichiers Markdown fournissent au RAG les règles métier, les incidents et le runbook. La table `known_issues` contient les causes attendues pour l'évaluation : elle n'est jamais exposée aux agents.
+
 ### Tables sources (créées par `00_load_data`)
 
 | Table | Lignes | Contenu |
@@ -210,6 +214,21 @@ Catalogue : `workspace`, schéma : `forecast_debug`, volume : `raw` (dossiers `d
 | `actual_sales` | 12 | Ventes réelles (non utilisées par les outils) |
 | `known_issues` | 12 | **Vérité terrain, réservée à l'évaluation.** Colonnes : `case_id`, `expected_root_cause`, `secondary_cause`, `difficulty`, `requires_rag`, `issue_description` |
 | `rag_documents` | 10 | Documents texte pour le RAG |
+
+### Exemple : analyser le cas CASE_004
+
+Dans ce scénario, Batch prévoit 900 unités contre 1 200 pour Real-Time. Le snapshot Batch a 50 heures, ce qui dépasse le seuil de fraîcheur de 24 heures ; la cause attendue est donc `STALE_DATA`.
+
+```sql
+SELECT g.case_id, g.batch_forecast, g.realtime_forecast,
+       g.difference, g.difference_pct,
+       f.batch_age_hours, f.freshness_status
+FROM workspace.forecast_debug.cmp_forecast_gap AS g
+JOIN workspace.forecast_debug.cmp_freshness AS f USING (case_id)
+WHERE g.case_id = 'CASE_004';
+```
+
+Cette requête lit les tables de comparaison produites par `01_comparison_engine_pyspark`. L'agent reçoit ces faits via ses outils et consulte séparément les documents RAG pour appliquer la règle des 24 heures ; la cause attendue de `known_issues` sert uniquement à évaluer le résultat.
 
 ### Tables de comparaison (créées par `01_comparison_engine_pyspark`)
 
