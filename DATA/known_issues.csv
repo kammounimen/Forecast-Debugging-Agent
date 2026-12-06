@@ -1,0 +1,13 @@
+case_id,expected_root_cause,secondary_cause,difficulty,requires_rag,issue_description
+CASE_001,DATA_MISMATCH,,easy,false,Historique de ventes sales_7d différent (100 vs 120).
+CASE_002,FEATURE_MISMATCH,,easy,false,"Feature promotion différente (0 en Batch, 1 en Real-Time)."
+CASE_003,CONFIG_MISMATCH,,easy,false,Horizon de prévision différent (7 vs 14 jours).
+CASE_004,STALE_DATA,,medium,true,"Snapshot Batch du 10/11 contre 12/11 (environ 49 h d'écart, au-delà du seuil de 24 h)."
+CASE_005,NO_ISSUE,,easy,true,"Écart de 1,9 %, inférieur à la tolérance de 5 %. Aucune différence d'entrée."
+CASE_006,FEATURE_MISMATCH,CONFIG_MISMATCH,hard,true,Deux causes simultanées : promotion différente et feature set FS1 vs FS2.
+CASE_007,NO_ISSUE,,medium,true,"Snapshot Real-Time plus récent de 6 h (sous le seuil de 24 h) et écart de 3,7 % (sous 5 %). Piège : ne pas conclure à des données obsolètes."
+CASE_008,MODEL_VERSION_MISMATCH,,medium,true,"Batch sur modèle V2, Real-Time sur V3."
+CASE_009,STALE_DATA,,hard,true,sales_7d diffère (90 vs 125) mais c'est un symptôme : la vraie cause est le snapshot Batch obsolète de 49 h.
+CASE_010,NO_ISSUE,,easy,true,"Écart de 1,4 % et 2 h de décalage de snapshot, tous deux dans la tolérance."
+CASE_011,FEATURE_MISMATCH,,medium,false,Prix différent (20 vs 24) : le Real-Time prévoit moins d'unités.
+CASE_012,CONFIG_MISMATCH,,medium,true,Preprocessing différent : standardization vs normalization.
