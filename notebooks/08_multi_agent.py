@@ -63,6 +63,10 @@ PARALLEL = True                        # False : Agents 1 puis 2 en séquence (s
 N_RUNS = 1                             # mettez 3 pour avoir 3 passes (environ 12 minutes)
 MAX_STEPS = 10
 MAX_TOKENS = 4000
+LLM_REQUEST_TIMEOUT_SECONDS = 30
+LLM_MAX_ATTEMPTS = 3
+LLM_RETRY_BASE_SECONDS = 2
+AGENT_TIMEOUT_SECONDS = 180
 PROMPT_VERSION = "ma_v2"
 CASES = [f"CASE_{i:03d}" for i in range(1, 13)]
 CAUSES = ["DATA_MISMATCH", "FEATURE_MISMATCH", "CONFIG_MISMATCH",
@@ -72,7 +76,7 @@ CONFIDENCES = {"high", "medium", "low"}
 from databricks.sdk import WorkspaceClient
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 w = WorkspaceClient()
-client = w.serving_endpoints.get_open_ai_client()
+client = w.serving_endpoints.get_open_ai_client().with_options(max_retries=0)
 
 # COMMAND ----------
 
@@ -84,17 +88,25 @@ def _text(msg):
     return c or ""
 
 
-def _chat(messages, tools=None):
+def _chat(messages, tools=None, deadline=None):
     kwargs = dict(model=MODEL, messages=messages, temperature=0, max_tokens=MAX_TOKENS)
     if tools:
         kwargs.update(tools=tools, tool_choice="auto")
-    for attempt in range(4):
+    for attempt in range(LLM_MAX_ATTEMPTS):
+        remaining = deadline - time.monotonic() if deadline is not None else LLM_REQUEST_TIMEOUT_SECONDS
+        if remaining <= 0:
+            raise TimeoutError("Agent deadline exceeded before LLM request")
+        kwargs["timeout"] = min(LLM_REQUEST_TIMEOUT_SECONDS, remaining)
         try:
             return client.chat.completions.create(**kwargs)
         except Exception:
-            if attempt == 3:
+            if attempt == LLM_MAX_ATTEMPTS - 1:
                 raise
-            time.sleep(5 * (attempt + 1))
+            remaining = deadline - time.monotonic() if deadline is not None else LLM_REQUEST_TIMEOUT_SECONDS
+            delay = min(LLM_RETRY_BASE_SECONDS * (2 ** attempt), max(0, remaining))
+            if delay <= 0:
+                raise
+            time.sleep(delay)
 
 
 def _parse_obj(text):
@@ -112,12 +124,22 @@ REPAIR_MESSAGE = ("Ta réponse précédente n'est pas un objet JSON exploitable.
 
 def run_llm_agent(system, user, tools, dispatch_fn, validate=None):
     """Boucle d'outils générique. Une seule relance de format si la réponse finale est vide ou invalide."""
+    started = time.monotonic()
+    deadline = started + AGENT_TIMEOUT_SECONDS
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     called, outputs, n_llm = [], [], 0
+    errors = []
     res = {"obj": None, "raw": "", "repaired": False, "tools": called, "tool_outputs": outputs,
            "n_llm": 0, "error": None}
     for step in range(1, MAX_STEPS + 1):
-        resp = _chat(messages, tools)
+        if time.monotonic() >= deadline:
+            errors.append(f"Agent timeout after {AGENT_TIMEOUT_SECONDS}s")
+            break
+        try:
+            resp = _chat(messages, tools, deadline=deadline)
+        except Exception as e:
+            errors.append(f"LLM request failed at step {step}: {type(e).__name__}: {e}")
+            break
         n_llm += 1
         msg = resp.choices[0].message
         if not msg.tool_calls:
@@ -125,10 +147,15 @@ def run_llm_agent(system, user, tools, dispatch_fn, validate=None):
             obj = _parse_obj(raw)
             if obj is None or (validate and not validate(obj)):
                 res["repaired"] = True
+                res["raw"] = raw
                 if raw.strip():
                     messages.append({"role": "assistant", "content": raw})
                 messages.append({"role": "user", "content": REPAIR_MESSAGE})
-                raw = _text(_chat(messages, None).choices[0].message)
+                try:
+                    raw = _text(_chat(messages, None, deadline=deadline).choices[0].message)
+                except Exception as e:
+                    errors.append(f"LLM format repair failed: {type(e).__name__}: {e}")
+                    break
                 n_llm += 1
                 obj = _parse_obj(raw)
                 if obj is not None and validate and not validate(obj):
@@ -146,12 +173,26 @@ def run_llm_agent(system, user, tools, dispatch_fn, validate=None):
             except json.JSONDecodeError:
                 args = {}
             called.append(tc.function.name)
-            content = dispatch_fn(tc.function.name, args)
+            try:
+                content = dispatch_fn(tc.function.name, args)
+                if isinstance(content, str):
+                    try:
+                        tool_result = json.loads(content)
+                    except json.JSONDecodeError:
+                        tool_result = None
+                    if isinstance(tool_result, dict) and tool_result.get("error"):
+                        errors.append(f"Tool {tc.function.name} returned an error: {tool_result['error']}")
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
+                errors.append(f"Tool {tc.function.name} failed: {error}")
+                content = json.dumps({"error": error, "tool": tc.function.name})
             outputs.append((tc.function.name, content))
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": content})
     else:
-        res["error"] = "max_steps"
+        errors.append("Agent reached max_steps")
     res["n_llm"] = n_llm
+    res["error"] = "; ".join(errors) or None
+    res["seconds"] = round(time.monotonic() - started, 1)
     return res
 
 # COMMAND ----------
@@ -206,6 +247,21 @@ def dispatch_rag(name, args):
     if name != "search_knowledge":
         return json.dumps({"error": "outil non disponible"})
     return json.dumps(search_knowledge(args.get("query"), args.get("k", 3)), ensure_ascii=False, default=str)
+
+
+def _run_agent_node(name, agent, case_id):
+    started = time.monotonic()
+    print(f"[{case_id}] {name} started")
+    try:
+        result = agent(case_id)
+    except Exception as e:
+        result = {"obj": None, "raw": "", "repaired": False, "tools": [], "tool_outputs": [],
+                  "n_llm": 0, "error": f"{type(e).__name__}: {e}"}
+    elapsed = round(time.monotonic() - started, 1)
+    result.setdefault("seconds", elapsed)
+    print(f"[{case_id}] {name} finished in {elapsed}s"
+          + (f" (error: {result['error']})" if result.get("error") else ""))
+    return result
 
 
 def agent1_investigator(case_id):
@@ -293,26 +349,33 @@ class State(TypedDict, total=False):
     analyst_raw: str
     analyst_llm: int
     analyst_repaired: bool
+    analyst_error: Optional[str]
 
 
 def node_investigator(state):
-    return {"inv": agent1_investigator(state["case_id"])}
+    return {"inv": _run_agent_node("investigator", agent1_investigator, state["case_id"])}
 
 
 def node_knowledge(state):
-    return {"kn": agent2_knowledge(state["case_id"])}
+    return {"kn": _run_agent_node("knowledge", agent2_knowledge, state["case_id"])}
 
 
-def node_analyst(state):
+def _node_analyst(state):
     inv, kn = state["inv"], state["kn"]
     inv_obj = inv["obj"] or {"facts": [], "note": "Agent 1 n'a pas produit de faits exploitables"}
     kn_obj = kn["obj"] or {"rules": [], "similar_incidents": [], "note": "Agent 2 n'a pas produit de règles exploitables"}
+    agent_status = (f"Agent 1 : {inv.get('error') or 'terminé'}\n"
+                    f"Agent 2 : {kn.get('error') or 'terminé'}")
     rag_note = "" if USE_RAG else "\nAucune documentation n'est disponible : n'invente aucun seuil."
-    user = (f"Cas : {state['case_id']}\n\nFAITS (Agent 1) :\n{json.dumps(inv_obj, ensure_ascii=False)}\n\n"
+    user = (f"Cas : {state['case_id']}\n\nÉTAT DES AGENTS AMONT :\n{agent_status}\n"
+            "Si un agent a échoué, indique cette limite dans la recommandation et utilise une confiance faible. "
+            "L'absence de données due à un échec ne prouve pas NO_ISSUE.\n\n"
+            f"FAITS (Agent 1) :\n{json.dumps(inv_obj, ensure_ascii=False)}\n\n"
             f"RÈGLES ET INCIDENTS (Agent 2) :\n{json.dumps(kn_obj, ensure_ascii=False)}{rag_note}")
     res = run_llm_agent(ANALYST_SYSTEM, user, None, lambda n, a: "{}",
                         validate=lambda o: o.get("primary_cause") in CAUSES)
     n_llm, report = res["n_llm"], normalize_report(res["obj"])
+    analyst_errors = [res["error"]] if res["error"] else []
     verification = {"passed": False, "problems": ["rapport illisible"], "revised": False, "sources_allowed": []}
     if report:
         problems, allowed = verify_report(report, inv, kn)
@@ -325,13 +388,31 @@ def node_analyst(state):
             res2 = run_llm_agent(ANALYST_SYSTEM, user + "\n\n" + fb, None, lambda n, a: "{}",
                                  validate=lambda o: o.get("primary_cause") in CAUSES)
             n_llm += res2["n_llm"]
+            if res2["error"]:
+                analyst_errors.append(res2["error"])
             report2 = normalize_report(res2["obj"])
             if report2:
                 problems2, _ = verify_report(report2, inv, kn)
                 report, problems = report2, problems2
         verification = {"passed": not problems, "problems": problems, "revised": revised, "sources_allowed": allowed}
         report["verification"] = verification
-    return {"final": report, "analyst_raw": res["raw"], "analyst_llm": n_llm, "analyst_repaired": res["repaired"]}
+    return {"final": report, "analyst_raw": res["raw"], "analyst_llm": n_llm,
+            "analyst_repaired": res["repaired"], "analyst_error": "; ".join(analyst_errors) or None}
+
+
+def node_analyst(state):
+    started = time.monotonic()
+    case_id = state["case_id"]
+    print(f"[{case_id}] analyst started")
+    try:
+        result = _node_analyst(state)
+    except Exception as e:
+        result = {"final": None, "analyst_raw": "", "analyst_llm": 0,
+                  "analyst_repaired": False, "analyst_error": f"{type(e).__name__}: {e}"}
+    elapsed = round(time.monotonic() - started, 1)
+    print(f"[{case_id}] analyst finished in {elapsed}s"
+          + (f" (error: {result['analyst_error']})" if result.get("analyst_error") else ""))
+    return result
 
 
 def build_graph():
@@ -358,13 +439,15 @@ def run_case(case_id):
     t0 = time.time()
     st = GRAPH.invoke({"case_id": case_id})
     inv, kn = st["inv"], st["kn"]
+    errors = [inv.get("error"), kn.get("error"), st.get("analyst_error")]
     return {"case_id": case_id, "report": st.get("final"), "raw": st.get("analyst_raw", ""),
             "inv": inv, "kn": kn,
             "tools": inv["tools"] + kn["tools"],
             "tool_outputs": inv["tool_outputs"] + kn["tool_outputs"],
             "n_llm": inv["n_llm"] + kn["n_llm"] + st.get("analyst_llm", 0),
             "repaired": bool(inv["repaired"] or kn["repaired"] or st.get("analyst_repaired")),
-            "error": inv["error"] or kn["error"], "seconds": round(time.time() - t0, 1)}
+            "error": "; ".join(error for error in errors if error) or None,
+            "seconds": round(time.time() - t0, 1)}
 
 # COMMAND ----------
 

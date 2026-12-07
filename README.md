@@ -382,6 +382,8 @@ Version du prompt : `v1`. Elle n'a pas été retouchée après avoir vu les rés
 
 Orchestré par LangGraph : les agents 1 et 2 partent en parallèle, l'agent 3 attend les deux (`PARALLEL = False` permet une exécution séquentielle). Même modèle, mêmes outils et mêmes documents que l'agent unique.
 
+Pour limiter les blocages liés aux appels LLM, chaque requête a un délai de 30 s et trois tentatives au maximum (retries internes désactivés) ; chaque boucle d'agent vérifie un budget de 180 s entre opérations. Les erreurs d'agent ou d'outil sont conservées et transmises à l'analyste, et la durée de chaque nœud est journalisée. Une collecte incomplète ne doit pas être interprétée comme `NO_ISSUE`.
+
 **Vérification par le code** (et non par le LLM), après l'agent 3 :
 
 - chaque source citée doit exister (`tool:<nom>` d'un outil réellement appelé, ou `doc:<id>` d'un document réellement retrouvé) ;
